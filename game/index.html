@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crystal Labyrinth</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#0d1020; font-family: system-ui, sans-serif; }
+  #game { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  #status { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Crystal Labyrinth: explore a foggy maze, collect crystals and reach the glowing exit portal"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+// Crystal Labyrinth — a single-file maze game. No libraries, no network.
+// A recursive-backtracker maze, fog of war that lifts as you explore, a
+// minimap that fills in behind you, crystals to collect, a timer and a
+// move counter, three depths of increasing size, and WebAudio chimes.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+let W = 1280, H = 720;
+function resize(){ W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+window.addEventListener('resize', resize); resize();
+
+// --- deterministic RNG (mulberry32) so screenshot seeds are stable ---
+function makeRng(seed){ let a = seed >>> 0; return function(){ a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+// --- maze generation: recursive backtracker on a cell grid ---
+function generateMaze(cols, rows, rng){
+  const cells = [];
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++)
+    cells.push({ x, y, walls: [true, true, true, true], visited: false });
+  const at = (x, y) => (x < 0 || y < 0 || x >= cols || y >= rows) ? null : cells[y * cols + x];
+  const stack = [cells[0]]; cells[0].visited = true;
+  const dirs = [[0,-1,0,2],[1,0,1,3],[0,1,2,0],[-1,0,3,1]];
+  while (stack.length){
+    const cur = stack[stack.length - 1];
+    const options = [];
+    for (const [dx, dy, w, ow] of dirs){ const n = at(cur.x + dx, cur.y + dy); if (n && !n.visited) options.push([n, w, ow]); }
+    if (!options.length){ stack.pop(); continue; }
+    const [next, w, ow] = options[Math.floor(rng() * options.length)];
+    cur.walls[w] = false; next.walls[ow] = false; next.visited = true; stack.push(next);
+  }
+  // Knock out a few extra walls to create loops and kinder routes.
+  for (let i = 0; i < cols * rows * 0.06; i++){
+    const c = cells[Math.floor(rng() * cells.length)];
+    const d = Math.floor(rng() * 4); const [dx, dy, w, ow] = dirs[d]; const n = at(c.x + dx, c.y + dy);
+    if (n){ c.walls[w] = false; n.walls[ow] = false; }
+  }
+  return { cells, at, cols, rows };
+}
+
+const LEVELS = [
+  { name: 'Depth 1 · The Shallow Vein', cols: 13, rows: 9, crystals: 5 },
+  { name: 'Depth 2 · The Glittering Deep', cols: 17, rows: 12, crystals: 7 },
+  { name: 'Depth 3 · The Heart of the Mountain', cols: 21, rows: 14, crystals: 9 },
+];
+
+let screen = 'title'; // title | play | levelclear | win
+let levelIndex = 0, maze = null, player = { x: 0, y: 0 }, crystals = new Set(), collected = 0;
+let explored = new Set(), moves = 0, startTime = 0, elapsed = 0, totalTime = 0, totalMoves = 0, score = 0;
+let seed = 1, rng = makeRng(1), bumpT = 0, winT = 0;
+
+function startLevel(idx, keepTotals){
+  levelIndex = idx;
+  const L = LEVELS[idx];
+  rng = makeRng(seed * 100 + idx * 17 + 3);
+  maze = generateMaze(L.cols, L.rows, rng);
+  player = { x: 0, y: 0 };
+  explored = new Set(); crystals = new Set(); collected = 0; moves = 0;
+  // Place crystals on far cells.
+  const far = maze.cells.filter(c => (c.x + c.y) > (L.cols + L.rows) * 0.45);
+  while (crystals.size < L.crystals && far.length){
+    const c = far[Math.floor(rng() * far.length)]; crystals.add(c.y * L.cols + c.x);
+  }
+  reveal(); startTime = performance.now(); elapsed = 0;
+  if (!keepTotals){ totalTime = 0; totalMoves = 0; score = 0; }
+  screen = 'play';
+}
+function reveal(){
+  // Fog lifts around the player: mark nearby cells explored.
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++){
+    if (Math.abs(dx) + Math.abs(dy) > 3) continue;
+    const c = maze.at(player.x + dx, player.y + dy); if (c) explored.add(c.y * maze.cols + c.x);
+  }
+}
+function canMove(dx, dy){
+  const c = maze.at(player.x, player.y); if (!c) return false;
+  const wi = dy === -1 ? 0 : dx === 1 ? 1 : dy === 1 ? 2 : 3;
+  return !c.walls[wi];
+}
+let audioCtx = null;
+function beep(freq, dur, type){
+  try{
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq; g.gain.value = 0.08;
+    o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + dur);
+  }catch(e){}
+}
+function tryMove(dx, dy){
+  if (screen !== 'play') return;
+  if (!canMove(dx, dy)){ bumpT = 0.15; beep(120, 0.06, 'square'); return; }
+  player.x += dx; player.y += dy; moves++; reveal();
+  const key = player.y * maze.cols + player.x;
+  if (crystals.has(key)){ crystals.delete(key); collected++; score += 100; beep(880, 0.12); beep(1320, 0.18); }
+  else beep(330, 0.04);
+  if (player.x === maze.cols - 1 && player.y === maze.rows - 1){
+    totalTime += elapsed; totalMoves += moves; score += Math.max(0, 500 - Math.floor(elapsed) * 5) + collected * 25;
+    if (levelIndex >= LEVELS.length - 1){ screen = 'win'; winT = 0; beep(660, 0.2); beep(990, 0.3); }
+    else screen = 'levelclear';
+  }
+  statusEl.textContent = 'Moves ' + moves + ', crystals ' + collected + ', time ' + Math.floor(elapsed) + ' seconds';
+}
+window.addEventListener('keydown', (e) => {
+  const k = e.key;
+  if (screen === 'title' && (k === 'Enter' || k === ' ')){ startLevel(0, false); e.preventDefault(); return; }
+  if (screen === 'levelclear' && (k === 'Enter' || k === ' ')){ startLevel(levelIndex + 1, true); e.preventDefault(); return; }
+  if (screen === 'win' && (k === 'Enter' || k === ' ')){ screen = 'title'; e.preventDefault(); return; }
+  if ((k === 'h' || k === 'H') && screen === 'play'){ computeHint(); return; }
+  if (k === 'ArrowUp' || k === 'w' || k === 'W') tryMove(0, -1);
+  else if (k === 'ArrowRight' || k === 'd' || k === 'D') tryMove(1, 0);
+  else if (k === 'ArrowDown' || k === 's' || k === 'S') tryMove(0, 1);
+  else if (k === 'ArrowLeft' || k === 'a' || k === 'A') tryMove(-1, 0);
+  else return;
+  e.preventDefault();
+});
+// Mouse / touch: click a neighbouring cell (or swipe) to move.
+let touchStart = null;
+canvas.addEventListener('pointerdown', (e) => { touchStart = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', (e) => {
+  if (!touchStart) return;
+  const dx = e.clientX - touchStart[0], dy = e.clientY - touchStart[1]; touchStart = null;
+  if (screen !== 'play'){ if (screen === 'title') startLevel(0, false); else if (screen === 'levelclear') startLevel(levelIndex + 1, true); else if (screen === 'win') screen = 'title'; return; }
+  if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
+  if (Math.abs(dx) > Math.abs(dy)) tryMove(Math.sign(dx), 0); else tryMove(0, Math.sign(dy));
+});
+
+// Breadth-first hint: the shortest open route from the player to the exit,
+// shown briefly when H is pressed (costs 25 points, so it stays a choice).
+let hintPath = [], hintT = 0;
+function computeHint(){
+  const L = LEVELS[levelIndex]; const goal = (L.rows - 1) * L.cols + (L.cols - 1);
+  const prev = new Map(); const queue = [player.y * L.cols + player.x]; prev.set(queue[0], -1);
+  while (queue.length){
+    const cur = queue.shift(); if (cur === goal) break;
+    const c = maze.cells[cur];
+    const nexts = [[0,-1,0],[1,0,1],[0,1,2],[-1,0,3]];
+    for (const [dx, dy, w] of nexts){
+      if (c.walls[w]) continue;
+      const nk = (c.y + dy) * L.cols + (c.x + dx);
+      if (!prev.has(nk)){ prev.set(nk, cur); queue.push(nk); }
+    }
+  }
+  hintPath = []; let cur = goal;
+  while (cur !== -1 && cur !== undefined){ hintPath.push(cur); cur = prev.get(cur); }
+  hintPath.reverse(); hintT = 3; score = Math.max(0, score - 25);
+}
+function fmtTime(s){ const m = Math.floor(s / 60), ss = Math.floor(s % 60); return m + ':' + String(ss).padStart(2, '0'); }
+function draw(){
+  ctx.fillStyle = '#0d1020'; ctx.fillRect(0, 0, W, H);
+  if (screen === 'title'){ drawTitle(); requestAnimationFrame(draw); return; }
+  if (screen === 'play' || screen === 'levelclear') elapsed = (performance.now() - startTime) / 1000;
+  drawMaze(); drawHud();
+  if (screen === 'levelclear') drawPanel('Depth cleared!', ['Time ' + fmtTime(elapsed) + ' · Moves ' + moves + ' · Crystals ' + collected, 'Press Enter for the next depth']);
+  if (screen === 'win'){ winT += 0.016; drawPanel('You found the Heart Crystal!', ['Total time ' + fmtTime(totalTime) + ' · Total moves ' + totalMoves, 'Final score ' + score, 'Press Enter to play again']); }
+  if (bumpT > 0) bumpT -= 0.016;
+  requestAnimationFrame(draw);
+}
+function drawTitle(){
+  ctx.fillStyle = '#171b36'; ctx.fillRect(0, 0, W, H);
+  // Decorative mini maze
+  ctx.strokeStyle = '#3a4176'; ctx.lineWidth = 3;
+  for (let i = 0; i < 9; i++){ ctx.strokeRect(240 + i * 90, 120, 80, 80); }
+  ctx.fillStyle = '#e8b4ff'; ctx.font = 'bold 64px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText('CRYSTAL LABYRINTH', W / 2, 320);
+  ctx.fillStyle = '#cfd6ff'; ctx.font = '24px system-ui';
+  ctx.fillText('Explore a foggy maze, gather crystals, and reach the glowing exit.', W / 2, 380);
+  ctx.fillText('The map fills in as you go. Every run is timed and counted.', W / 2, 420);
+  ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 28px system-ui';
+  ctx.fillText('Press Enter or tap to descend', W / 2, 500);
+  ctx.fillStyle = '#9aa3d6'; ctx.font = '20px system-ui';
+  ctx.fillText('Move: Arrow keys / WASD / swipe · 3 depths · fog of war · minimap', W / 2, 560);
+}
+function drawMaze(){
+  const L = LEVELS[levelIndex];
+  const cell = Math.min((W - 360) / L.cols, (H - 150) / L.rows);
+  const ox = 30, oy = 110;
+  // Exit portal
+  const ex = ox + (L.cols - 1) * cell, ey = oy + (L.rows - 1) * cell;
+  const pulse = 0.75 + 0.25 * Math.sin(performance.now() / 300);
+  ctx.fillStyle = 'rgba(80,255,170,' + (0.35 * pulse) + ')'; ctx.fillRect(ex, ey, cell, cell);
+  ctx.fillStyle = '#37e08b'; ctx.font = 'bold ' + Math.floor(cell * 0.5) + 'px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText('EXIT', ex + cell / 2, ey + cell * 0.62);
+  // Cells: explored bright, unexplored fogged
+  for (const c of maze.cells){
+    const seen = explored.has(c.y * L.cols + c.x);
+    const x = ox + c.x * cell, y = oy + c.y * cell;
+    ctx.fillStyle = seen ? '#232850' : '#11142a'; ctx.fillRect(x, y, cell, cell);
+    ctx.strokeStyle = seen ? '#8f9bff' : '#252a52'; ctx.lineWidth = seen ? 3 : 2;
+    ctx.beginPath();
+    if (c.walls[0]){ ctx.moveTo(x, y); ctx.lineTo(x + cell, y); }
+    if (c.walls[1]){ ctx.moveTo(x + cell, y); ctx.lineTo(x + cell, y + cell); }
+    if (c.walls[2]){ ctx.moveTo(x, y + cell); ctx.lineTo(x + cell, y + cell); }
+    if (c.walls[3]){ ctx.moveTo(x, y + cell); ctx.lineTo(x, y); }
+    ctx.stroke();
+  }
+  // Crystals
+  for (const key of crystals){
+    const cx = key % L.cols, cy = Math.floor(key / L.cols);
+    if (!explored.has(key)) continue;
+    const x = ox + cx * cell + cell / 2, y = oy + cy * cell + cell / 2;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#e879ff'; ctx.fillRect(-cell * 0.16, -cell * 0.16, cell * 0.32, cell * 0.32); ctx.restore();
+  }
+  // Hint path (fades over a few seconds)
+  if (hintT > 0){
+    hintT -= 0.016; ctx.fillStyle = 'rgba(255,215,106,0.45)';
+    for (const key of hintPath){ const hx = ox + (key % L.cols) * cell, hy = oy + Math.floor(key / L.cols) * cell; ctx.fillRect(hx + cell * 0.35, hy + cell * 0.35, cell * 0.3, cell * 0.3); }
+  }
+  // Player
+  const px = ox + player.x * cell + cell / 2, py = oy + player.y * cell + cell / 2;
+  const shake = bumpT > 0 ? (Math.random() - 0.5) * 4 : 0;
+  ctx.beginPath(); ctx.arc(px + shake, py, cell * 0.32, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffd76a'; ctx.fill(); ctx.strokeStyle = '#fff3c4'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.fillStyle = '#5b4300'; ctx.font = 'bold ' + Math.floor(cell * 0.34) + 'px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText('★', px + shake, py + cell * 0.12);
+  drawMinimap(ox + L.cols * cell + 30, oy, L);
+}
+function drawMinimap(mx, my, L){
+  const s = 11;
+  ctx.fillStyle = '#0a0d1d'; ctx.fillRect(mx - 8, my - 34, L.cols * s + 16, L.rows * s + 48);
+  ctx.fillStyle = '#cfd6ff'; ctx.font = 'bold 16px system-ui'; ctx.textAlign = 'left';
+  ctx.fillText('MAP — fills as you explore', mx, my - 12);
+  for (const c of maze.cells){
+    const seen = explored.has(c.y * L.cols + c.x);
+    ctx.fillStyle = seen ? '#4a559f' : '#1a1e38'; ctx.fillRect(mx + c.x * s, my + c.y * s, s - 1, s - 1);
+  }
+  ctx.fillStyle = '#37e08b'; ctx.fillRect(mx + (L.cols - 1) * s, my + (L.rows - 1) * s, s - 1, s - 1);
+  ctx.fillStyle = '#ffd76a'; ctx.fillRect(mx + player.x * s, my + player.y * s, s - 1, s - 1);
+  ctx.fillStyle = '#9aa3d6'; ctx.font = '15px system-ui';
+  ctx.fillText('Explored ' + explored.size + ' / ' + (L.cols * L.rows) + ' cells', mx, my + L.rows * s + 26);
+}
+function drawHud(){
+  const L = LEVELS[levelIndex];
+  ctx.fillStyle = '#e8ebff'; ctx.font = 'bold 30px system-ui'; ctx.textAlign = 'left';
+  ctx.fillText(L.name, 30, 48);
+  ctx.font = '22px system-ui'; ctx.fillStyle = '#cfd6ff';
+  ctx.fillText('⏱ ' + fmtTime(elapsed) + '    Moves: ' + moves + '    ◆ Crystals: ' + collected + ' / ' + L.crystals + '    Score: ' + score, 30, 84);
+  ctx.fillStyle = '#9aa3d6'; ctx.font = '17px system-ui'; ctx.textAlign = 'right';
+  ctx.fillText('Arrows / WASD / swipe · H = hint (-25)', W - 24, 48);
+}
+function drawPanel(title, lines){
+  ctx.fillStyle = 'rgba(5,6,16,0.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#1d2247'; ctx.fillRect(W / 2 - 330, H / 2 - 120, 660, 240);
+  ctx.strokeStyle = '#e8b4ff'; ctx.lineWidth = 3; ctx.strokeRect(W / 2 - 330, H / 2 - 120, 660, 240);
+  ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 36px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText(title, W / 2, H / 2 - 50);
+  ctx.fillStyle = '#e8ebff'; ctx.font = '22px system-ui';
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, H / 2 + 5 + i * 36));
+}
+
+// --- screenshot staging (?shot=start|play|end&seed=N) ---
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+if (params.get('seed')) seed = Number(params.get('seed')) || 1;
+if (shot === 'play' || shot === 'end'){
+  startLevel(shot === 'end' ? 1 : 0, false);
+  // Walk a deterministic route toward the exit so the staged frame shows
+  // real exploration, crystals and a filled-in map.
+  const rngWalk = makeRng(seed * 31 + 7);
+  const steps = shot === 'end' ? 90 : 42;
+  for (let i = 0; i < steps; i++){
+    const opts = [[0,-1],[1,0],[0,1],[-1,0]].filter(([dx, dy]) => canMove(dx, dy));
+    if (!opts.length) break;
+    // Bias toward the exit.
+    opts.sort((a, b) => ((player.x + b[0]) + (player.y + b[1])) - ((player.x + a[0]) + (player.y + a[1])));
+    const pick = rngWalk() < 0.7 ? opts[0] : opts[Math.floor(rngWalk() * opts.length)];
+    const before = [player.x, player.y]; tryMove(pick[0], pick[1]);
+    if (player.x === before[0] && player.y === before[1]) break;
+    if (screen !== 'play') break;
+  }
+  if (shot === 'end'){ screen = 'win'; totalTime = elapsed + 95; totalMoves = moves + 120; score = Math.max(score, 1450); }
+  elapsed = shot === 'end' ? 42 : 18;
+}
+requestAnimationFrame(() => { draw(); window.__shotReady = true; });
+</script>
+</body>
+</html>
