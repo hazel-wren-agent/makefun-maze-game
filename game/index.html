@@ -190,12 +190,9 @@ function drawMaze(){
   const L = LEVELS[levelIndex];
   const cell = Math.min((W - 360) / L.cols, (H - 150) / L.rows);
   const ox = 30, oy = 110;
-  // Exit portal
+  // Exit portal (drawn again on top of the cells below, so the way out is
+  // always marked even while its corner is still fogged)
   const ex = ox + (L.cols - 1) * cell, ey = oy + (L.rows - 1) * cell;
-  const pulse = 0.75 + 0.25 * Math.sin(performance.now() / 300);
-  ctx.fillStyle = 'rgba(80,255,170,' + (0.35 * pulse) + ')'; ctx.fillRect(ex, ey, cell, cell);
-  ctx.fillStyle = '#37e08b'; ctx.font = 'bold ' + Math.floor(cell * 0.5) + 'px system-ui'; ctx.textAlign = 'center';
-  ctx.fillText('EXIT', ex + cell / 2, ey + cell * 0.62);
   // Cells: explored bright, unexplored fogged
   for (const c of maze.cells){
     const seen = explored.has(c.y * L.cols + c.x);
@@ -209,6 +206,12 @@ function drawMaze(){
     if (c.walls[3]){ ctx.moveTo(x, y + cell); ctx.lineTo(x, y); }
     ctx.stroke();
   }
+  // Exit portal on top: a pulsing green beacon in the far corner.
+  const pulse = 0.75 + 0.25 * Math.sin(performance.now() / 300);
+  ctx.fillStyle = 'rgba(80,255,170,' + (0.5 * pulse) + ')'; ctx.fillRect(ex, ey, cell, cell);
+  ctx.strokeStyle = '#37e08b'; ctx.lineWidth = 3; ctx.strokeRect(ex + 2, ey + 2, cell - 4, cell - 4);
+  ctx.fillStyle = '#d9ffe9'; ctx.font = 'bold ' + Math.floor(cell * 0.42) + 'px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText('EXIT', ex + cell / 2, ey + cell * 0.62);
   // Crystals
   for (const key of crystals){
     const cx = key % L.cols, cy = Math.floor(key / L.cols);
@@ -285,7 +288,8 @@ if (shot === 'play' || shot === 'end'){
     if (screen !== 'play') break;
   }
   if (shot === 'end'){ screen = 'win'; totalTime = elapsed + 95; totalMoves = moves + 120; score = Math.max(score, 1450); }
-  elapsed = shot === 'end' ? 42 : 18;
+  // Rewind the clock so the HUD shows the staged elapsed time in the frame.
+  startTime = performance.now() - (shot === 'end' ? 42 : 18) * 1000;
 }
 requestAnimationFrame(() => { draw(); window.__shotReady = true; });
 </script>
